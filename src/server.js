@@ -1,0 +1,549 @@
+import "dotenv/config";
+import fs from "fs";
+import path from "path";
+import crypto from "crypto";
+import express from "express";
+import pino from "pino";
+import QRCode from "qrcode";
+import makeWASocket, {
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  useMultiFileAuthState,
+} from "@whiskeysockets/baileys";
+
+const PORT = Number(process.env.PORT || 4000);
+const API_KEY = (process.env.WA_QR_ENGINE_API_KEY || "").trim();
+const SESSIONS_DIR = path.resolve(process.env.SESSIONS_DIR || "./sessions");
+const DEFAULT_WEBHOOK_URL = (process.env.DEFAULT_WEBHOOK_URL || "").trim();
+
+fs.mkdirSync(SESSIONS_DIR, { recursive: true });
+
+const app = express();
+app.use(express.json({ limit: "10mb" }));
+
+/** @type {Map<string, any>} */
+const sessions = new Map();
+
+function sanitizeKey(instanceKey) {
+  return String(instanceKey || "").replace(/[^a-zA-Z0-9_-]/g, "");
+}
+
+function safeEqual(a, b) {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function requireApiKey(req, res, next) {
+  if (!API_KEY) {
+    return res.status(503).json({ error: "WA_QR_ENGINE_API_KEY is not configured" });
+  }
+  const auth = req.headers.authorization || "";
+  const bearer = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+  const received = String(
+    req.headers["x-api-key"] || req.headers["apikey"] || bearer || ""
+  ).trim();
+  if (!received || !safeEqual(API_KEY, received)) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+  next();
+}
+
+function sessionPaths(instanceKey) {
+  const safe = sanitizeKey(instanceKey);
+  const dir = path.join(SESSIONS_DIR, safe);
+  return {
+    safe,
+    dir,
+    metaFile: path.join(dir, "session-meta.json"),
+  };
+}
+
+function readSessionMeta(instanceKey) {
+  const { metaFile } = sessionPaths(instanceKey);
+  try {
+    if (fs.existsSync(metaFile)) {
+      return JSON.parse(fs.readFileSync(metaFile, "utf8"));
+    }
+  } catch {
+    // ignore corrupt meta
+  }
+  return {};
+}
+
+function writeSessionMeta(instanceKey, patch) {
+  const { dir, metaFile } = sessionPaths(instanceKey);
+  fs.mkdirSync(dir, { recursive: true });
+  const prev = readSessionMeta(instanceKey);
+  const next = { ...prev, ...patch, updatedAt: new Date().toISOString() };
+  fs.writeFileSync(metaFile, JSON.stringify(next, null, 2), "utf8");
+  return next;
+}
+
+function clearAuthFilesOnly(instanceKey) {
+  const { dir } = sessionPaths(instanceKey);
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir)) {
+    if (entry === "session-meta.json") continue;
+    fs.rmSync(path.join(dir, entry), { recursive: true, force: true });
+  }
+}
+
+function buildWebhookTarget(rawUrl, apiKey) {
+  if (!rawUrl) return null;
+  const key = (apiKey || API_KEY || "").trim();
+  if (!key) return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    if (!parsed.searchParams.get("apikey")) {
+      parsed.searchParams.set("apikey", key);
+    }
+    return parsed.toString();
+  } catch {
+    const sep = rawUrl.includes("?") ? "&" : "?";
+    return `${rawUrl}${sep}apikey=${encodeURIComponent(key)}`;
+  }
+}
+
+async function dispatchWebhook(session, payload) {
+  const targetUrl = buildWebhookTarget(
+    session.webhookUrl || DEFAULT_WEBHOOK_URL,
+    session.webhookApiKey || API_KEY
+  );
+  if (!targetUrl) return { sent: false, reason: "missing_webhook_url" };
+
+  try {
+    const res = await fetch(targetUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: session.webhookApiKey || API_KEY,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10000),
+    });
+    return { sent: res.ok, status: res.status };
+  } catch (err) {
+    console.error(`[${session.instanceKey}] Webhook dispatch failed:`, err.message);
+    return { sent: false, reason: err.message };
+  }
+}
+
+function pushRecentMessage(session, msg) {
+  if (!msg?.key?.id) return;
+  if (session.recentMessages.some((m) => m.key?.id === msg.key.id)) return;
+  session.recentMessages.push(msg);
+  if (session.recentMessages.length > 200) {
+    session.recentMessages.splice(0, session.recentMessages.length - 200);
+  }
+}
+
+async function startSession(instanceKey, opts = {}) {
+  const { safe, dir } = sessionPaths(instanceKey);
+  if (!safe) throw new Error("Invalid instanceKey");
+
+  const meta = writeSessionMeta(safe, {
+    ...(opts.webhookUrl ? { webhookUrl: opts.webhookUrl } : {}),
+    ...(opts.webhookApiKey ? { webhookApiKey: opts.webhookApiKey } : {}),
+    ...(typeof opts.syncHistory === "boolean" ? { syncHistory: opts.syncHistory } : {}),
+    ...(typeof opts.ignoreGroups === "boolean" ? { ignoreGroups: opts.ignoreGroups } : {}),
+  });
+
+  let session = sessions.get(safe);
+  if (!session) {
+    session = {
+      instanceKey: safe,
+      sock: null,
+      state: "connecting", // "open" | "connecting" | "close"
+      qrCodeBase64: null,
+      phoneNumber: null,
+      ownerJid: null,
+      webhookUrl: meta.webhookUrl || DEFAULT_WEBHOOK_URL || null,
+      webhookApiKey: meta.webhookApiKey || API_KEY,
+      syncHistory: meta.syncHistory !== false,
+      ignoreGroups: meta.ignoreGroups !== false,
+      recentMessages: [],
+      reconnectTimer: null,
+      starting: false,
+      destroyed: false,
+    };
+    sessions.set(safe, session);
+  } else {
+    if (opts.webhookUrl) session.webhookUrl = opts.webhookUrl;
+    if (opts.webhookApiKey) session.webhookApiKey = opts.webhookApiKey;
+    if (typeof opts.syncHistory === "boolean") session.syncHistory = opts.syncHistory;
+    if (typeof opts.ignoreGroups === "boolean") session.ignoreGroups = opts.ignoreGroups;
+    session.destroyed = false;
+  }
+
+  if (session.starting || (session.sock && session.state === "open")) {
+    return session;
+  }
+
+  session.starting = true;
+  if (session.reconnectTimer) {
+    clearTimeout(session.reconnectTimer);
+    session.reconnectTimer = null;
+  }
+
+  try {
+    const { state, saveCreds } = await useMultiFileAuthState(dir);
+    const { version } = await fetchLatestBaileysVersion();
+
+    const sock = makeWASocket({
+      version,
+      auth: state,
+      logger: pino({ level: "silent" }),
+      printQRInTerminal: false,
+      syncFullHistory: Boolean(session.syncHistory),
+      browser: ["ShavyCRM", "Chrome", "120.0.0"],
+    });
+
+    session.sock = sock;
+    session.state = "connecting";
+
+    sock.ev.on("creds.update", saveCreds);
+
+    sock.ev.on("connection.update", async (update) => {
+      if (session.destroyed) return;
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        try {
+          session.qrCodeBase64 = await QRCode.toDataURL(qr);
+          session.state = "connecting";
+        } catch (err) {
+          console.error(`[${safe}] Failed to render QR DataURL:`, err.message);
+        }
+      }
+
+      if (connection === "open") {
+        session.state = "open";
+        session.qrCodeBase64 = null;
+        session.ownerJid = sock.user?.id || null;
+        session.phoneNumber = session.ownerJid
+          ? session.ownerJid.split("@")[0].split(":")[0]
+          : session.phoneNumber;
+
+        console.log(`[${safe}] WhatsApp connected (${session.ownerJid || "unknown"})`);
+        await dispatchWebhook(session, {
+          event: "CONNECTION_UPDATE",
+          instance: safe,
+          data: {
+            state: "open",
+            ownerJid: session.ownerJid,
+          },
+        });
+      } else if (connection === "close") {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+        const shouldRestart =
+          !session.destroyed &&
+          (statusCode === DisconnectReason.restartRequired || !isLoggedOut);
+
+        session.sock = null;
+        session.state = "close";
+
+        if (isLoggedOut) {
+          console.warn(`[${safe}] Logged out (401); clearing auth state for fresh QR`);
+          clearAuthFilesOnly(safe);
+          session.qrCodeBase64 = null;
+          await dispatchWebhook(session, {
+            event: "CONNECTION_UPDATE",
+            instance: safe,
+            data: { state: "close" },
+          });
+        } else if (shouldRestart) {
+          console.warn(`[${safe}] Connection closed (code=${statusCode}); reconnecting in 2s...`);
+          session.reconnectTimer = setTimeout(() => {
+            if (!session.destroyed) {
+              void startSession(safe).catch((err) =>
+                console.error(`[${safe}] Reconnect failed:`, err.message)
+              );
+            }
+          }, 2000);
+        }
+      }
+    });
+
+    sock.ev.on("messaging-history.set", async ({ messages }) => {
+      if (!Array.isArray(messages) || messages.length === 0) return;
+      for (const m of messages) {
+        if (!m?.key?.remoteJid) continue;
+        if (session.ignoreGroups && String(m.key.remoteJid).endsWith("@g.us")) continue;
+        pushRecentMessage(session, m);
+      }
+      if (session.syncHistory) {
+        const recentSlice = session.recentMessages.slice(-50);
+        await dispatchWebhook(session, {
+          event: "MESSAGES_SET",
+          instance: safe,
+          data: { messages: recentSlice },
+        });
+      }
+    });
+
+    sock.ev.on("messages.upsert", async (m) => {
+      if (!Array.isArray(m?.messages) || m.messages.length === 0) return;
+      const relevant = m.messages.filter((msg) => {
+        const jid = String(msg?.key?.remoteJid || "");
+        if (!jid || jid === "status@broadcast") return false;
+        if (session.ignoreGroups && jid.endsWith("@g.us")) return false;
+        return true;
+      });
+      if (relevant.length === 0) return;
+
+      for (const msg of relevant) {
+        pushRecentMessage(session, msg);
+      }
+
+      if (m.type === "notify" || session.syncHistory) {
+        await dispatchWebhook(session, {
+          event: "MESSAGES_UPSERT",
+          instance: safe,
+          data: relevant,
+        });
+      }
+    });
+  } finally {
+    session.starting = false;
+  }
+
+  return session;
+}
+
+app.get("/health", (_req, res) => {
+  res.json({
+    ok: true,
+    service: "shavy-wa-qr",
+    activeSessions: sessions.size,
+  });
+});
+
+app.post("/sessions/connect", requireApiKey, async (req, res) => {
+  try {
+    const {
+      instanceKey,
+      webhookUrl,
+      webhookApiKey,
+      syncHistory = true,
+      ignoreGroups = true,
+    } = req.body || {};
+
+    if (!instanceKey) {
+      return res.status(400).json({ error: "instanceKey is required" });
+    }
+
+    const session = await startSession(instanceKey, {
+      webhookUrl,
+      webhookApiKey,
+      syncHistory: Boolean(syncHistory),
+      ignoreGroups: Boolean(ignoreGroups),
+    });
+
+    // Wait briefly (up to 4s) for initial QR or open connection
+    const deadline = Date.now() + 4000;
+    while (
+      Date.now() < deadline &&
+      session.state !== "open" &&
+      !session.qrCodeBase64
+    ) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+
+    const connected = session.state === "open";
+    res.json({
+      instanceKey: session.instanceKey,
+      state: session.state,
+      status: connected ? "CONNECTED" : session.state === "connecting" ? "QR_PENDING" : "DISCONNECTED",
+      connected,
+      qrCodeBase64: connected ? null : session.qrCodeBase64,
+      phoneNumber: session.phoneNumber,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || "Failed to start session" });
+  }
+});
+
+app.get("/sessions/:instanceKey/status", requireApiKey, async (req, res) => {
+  try {
+    const safe = sanitizeKey(req.params.instanceKey);
+    const webhookUrl = typeof req.query.webhookUrl === "string" ? req.query.webhookUrl.trim() : "";
+    let session = sessions.get(safe);
+
+    if (!session) {
+      const { dir } = sessionPaths(safe);
+      if (fs.existsSync(dir)) {
+        session = await startSession(safe, webhookUrl ? { webhookUrl } : {});
+      } else {
+        return res.status(404).json({ error: "Session not found" });
+      }
+    } else if (webhookUrl && webhookUrl !== session.webhookUrl) {
+      session.webhookUrl = webhookUrl;
+      writeSessionMeta(safe, { webhookUrl });
+    }
+
+    const connected = session.state === "open";
+    const status = connected
+      ? "CONNECTED"
+      : session.state === "connecting" || session.qrCodeBase64
+        ? "QR_PENDING"
+        : "DISCONNECTED";
+
+    res.json({
+      instanceKey: session.instanceKey,
+      state: session.state,
+      status,
+      connected,
+      qrCodeBase64: connected ? null : session.qrCodeBase64,
+      phoneNumber: session.phoneNumber,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || "Failed to fetch status" });
+  }
+});
+
+app.post("/sessions/:instanceKey/sync", requireApiKey, async (req, res) => {
+  try {
+    const safe = sanitizeKey(req.params.instanceKey);
+    const { webhookUrl, limit = 50 } = req.body || {};
+    let session = sessions.get(safe);
+    if (!session) {
+      const { dir } = sessionPaths(safe);
+      if (fs.existsSync(dir)) {
+        session = await startSession(safe, webhookUrl ? { webhookUrl } : {});
+      } else {
+        return res.status(404).json({ error: "Session not found" });
+      }
+    } else if (webhookUrl && webhookUrl !== session.webhookUrl) {
+      session.webhookUrl = webhookUrl;
+      writeSessionMeta(safe, { webhookUrl });
+    }
+
+    const max = Math.min(200, Math.max(1, Number(limit) || 50));
+    const messages = session.recentMessages.slice(-max);
+
+    let webhookResult = null;
+    if (messages.length > 0 && (session.webhookUrl || DEFAULT_WEBHOOK_URL)) {
+      webhookResult = await dispatchWebhook(session, {
+        event: "MESSAGES_SET",
+        instance: safe,
+        data: { messages },
+      });
+    }
+
+    res.json({
+      ok: true,
+      instanceKey: safe,
+      count: messages.length,
+      messages,
+      webhookResult,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || "Failed to sync messages" });
+  }
+});
+
+app.post("/sessions/:instanceKey/send", requireApiKey, async (req, res) => {
+  try {
+    const safe = sanitizeKey(req.params.instanceKey);
+    const session = sessions.get(safe);
+    if (!session || !session.sock || session.state !== "open") {
+      return res.status(409).json({ error: "WhatsApp session is not connected" });
+    }
+
+    const { number, to, text, mediaUrl, mediaType, caption, fileName } = req.body || {};
+    const rawTarget = String(to || number || "").trim();
+    const jid = rawTarget.includes("@")
+      ? rawTarget
+      : `${rawTarget.replace(/\D/g, "")}@s.whatsapp.net`;
+
+    if (!jid || jid.startsWith("@")) {
+      return res.status(400).json({ error: "Valid recipient phone number or JID is required" });
+    }
+
+    let messageContent;
+    if (mediaUrl) {
+      const kind = String(mediaType || "document").toLowerCase();
+      if (kind === "image") {
+        messageContent = { image: { url: mediaUrl }, caption: caption || text || undefined };
+      } else if (kind === "video") {
+        messageContent = { video: { url: mediaUrl }, caption: caption || text || undefined };
+      } else if (kind === "audio") {
+        messageContent = { audio: { url: mediaUrl }, mimetype: "audio/ogg; codecs=opus" };
+      } else {
+        messageContent = {
+          document: { url: mediaUrl },
+          fileName: fileName || "attachment",
+          caption: caption || text || undefined,
+        };
+      }
+    } else if (text) {
+      messageContent = { text: String(text) };
+    } else {
+      return res.status(400).json({ error: "text or mediaUrl is required" });
+    }
+
+    const sent = await session.sock.sendMessage(jid, messageContent);
+    res.json({
+      ok: true,
+      id: sent?.key?.id || null,
+      key: sent?.key || null,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || "Failed to send WhatsApp message" });
+  }
+});
+
+app.delete("/sessions/:instanceKey", requireApiKey, async (req, res) => {
+  try {
+    const safe = sanitizeKey(req.params.instanceKey);
+    const session = sessions.get(safe);
+    if (session) {
+      session.destroyed = true;
+      if (session.reconnectTimer) {
+        clearTimeout(session.reconnectTimer);
+        session.reconnectTimer = null;
+      }
+      if (session.sock) {
+        await session.sock.logout().catch(() => {});
+        try {
+          session.sock.end(undefined);
+        } catch {
+          // ignore
+        }
+      }
+      sessions.delete(safe);
+    }
+
+    const { dir } = sessionPaths(safe);
+    if (fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    res.json({ ok: true, instanceKey: safe });
+  } catch (err) {
+    res.status(500).json({ error: err.message || "Failed to delete session" });
+  }
+});
+
+async function restoreExistingSessions() {
+  if (!fs.existsSync(SESSIONS_DIR)) return;
+  for (const entry of fs.readdirSync(SESSIONS_DIR)) {
+    const full = path.join(SESSIONS_DIR, entry);
+    if (!fs.statSync(full).isDirectory()) continue;
+    const credsPath = path.join(full, "creds.json");
+    if (fs.existsSync(credsPath)) {
+      console.log(`[shavy-wa-qr] Restoring paired session: ${entry}`);
+      void startSession(entry).catch((err) =>
+        console.error(`[${entry}] Restore failed:`, err.message)
+      );
+    }
+  }
+}
+
+app.listen(PORT, () => {
+  console.log(`[shavy-wa-qr] Listening on port ${PORT} (sessions: ${SESSIONS_DIR})`);
+  void restoreExistingSessions();
+});
