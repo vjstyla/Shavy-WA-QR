@@ -7,6 +7,7 @@ import pino from "pino";
 import QRCode from "qrcode";
 import makeWASocket, {
   DisconnectReason,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
@@ -134,6 +135,92 @@ async function dispatchWebhook(session, payload) {
   }
 }
 
+async function enrichMediaBase64(sock, msg) {
+  try {
+    const raw = msg?.message;
+    if (!raw) return msg;
+    const img = raw.imageMessage;
+    const sticker = raw.stickerMessage;
+    const mediaNode = img || sticker;
+    if (!mediaNode || mediaNode.base64) return msg;
+
+    const fileLen = Number(mediaNode.fileLength || 0);
+    if (fileLen > 2 * 1024 * 1024) return msg;
+
+    const buffer = await downloadMediaMessage(
+      msg,
+      "buffer",
+      {},
+      { reuploadRequest: sock.updateMediaMessage }
+    );
+    if (Buffer.isBuffer(buffer) && buffer.length > 0 && buffer.length <= 2 * 1024 * 1024) {
+      const mime =
+        mediaNode.mimetype || (sticker ? "image/webp" : "image/jpeg");
+      mediaNode.base64 = `data:${mime};base64,${buffer.toString("base64")}`;
+    }
+  } catch {
+    // Non-fatal: keep message even if media download fails
+  }
+  return msg;
+}
+function recordLidMapping(session, lidCandidate, phoneCandidate, nameCandidate) {
+  if (!session) return;
+  const lid = typeof lidCandidate === "string" ? lidCandidate.trim() : "";
+  const rawPhone = typeof phoneCandidate === "string" ? phoneCandidate.trim() : "";
+  if (lid && lid.endsWith("@lid") && rawPhone) {
+    const phoneJid = rawPhone.includes("@")
+      ? rawPhone
+      : `${rawPhone.replace(/\D/g, "")}@s.whatsapp.net`;
+    if (phoneJid.endsWith("@s.whatsapp.net")) {
+      session.lidToPhone.set(lid, phoneJid);
+      if (nameCandidate && typeof nameCandidate === "string" && nameCandidate.trim()) {
+        session.contactNames.set(phoneJid, nameCandidate.trim());
+      }
+    }
+  }
+  if (
+    rawPhone &&
+    rawPhone.endsWith("@s.whatsapp.net") &&
+    nameCandidate &&
+    typeof nameCandidate === "string" &&
+    nameCandidate.trim()
+  ) {
+    session.contactNames.set(rawPhone, nameCandidate.trim());
+  }
+}
+
+function enrichMessageIdentity(session, msg) {
+  if (!msg?.key) return msg;
+  const jid = String(msg.key.remoteJid || "");
+  const alt = [
+    msg.key.remoteJidAlt,
+    msg.key.senderPn,
+    msg.senderPn,
+    msg.key.participantAlt,
+    msg.key.participant,
+  ]
+    .filter((v) => typeof v === "string" && v.trim())
+    .map((v) => v.trim())
+    .find((v) => v.endsWith("@s.whatsapp.net") || /^\+?\d{7,15}$/.test(v));
+
+  if (jid.endsWith("@lid")) {
+    if (alt) {
+      recordLidMapping(session, jid, alt, msg.pushName);
+    }
+    const mapped = session.lidToPhone.get(jid);
+    if (mapped) {
+      if (!msg.key.remoteJidAlt) msg.key.remoteJidAlt = mapped;
+      if (!msg.key.senderPn) msg.key.senderPn = mapped;
+      if (!msg.pushName && session.contactNames.has(mapped)) {
+        msg.pushName = session.contactNames.get(mapped);
+      }
+    }
+  } else if (jid.endsWith("@s.whatsapp.net") && !msg.pushName && session.contactNames.has(jid)) {
+    msg.pushName = session.contactNames.get(jid);
+  }
+  return msg;
+}
+
 function pushRecentMessage(session, msg) {
   if (!msg?.key?.id) return;
   if (session.recentMessages.some((m) => m.key?.id === msg.key.id)) return;
@@ -168,6 +255,8 @@ async function startSession(instanceKey, opts = {}) {
       syncHistory: meta.syncHistory !== false,
       ignoreGroups: meta.ignoreGroups !== false,
       recentMessages: [],
+      lidToPhone: new Map(),
+      contactNames: new Map(),
       reconnectTimer: null,
       starting: false,
       destroyed: false,
@@ -208,6 +297,22 @@ async function startSession(instanceKey, opts = {}) {
     session.state = "connecting";
 
     sock.ev.on("creds.update", saveCreds);
+
+    const ingestContacts = (contacts) => {
+      if (!Array.isArray(contacts)) return;
+      for (const c of contacts) {
+        const id = typeof c?.id === "string" ? c.id : "";
+        const lid = typeof c?.lid === "string" ? c.lid : id.endsWith("@lid") ? id : "";
+        const phone =
+          (typeof c?.phoneNumber === "string" && c.phoneNumber) ||
+          (id.endsWith("@s.whatsapp.net") ? id : "");
+        const name = c?.notify || c?.name || c?.verifiedName || "";
+        recordLidMapping(session, lid, phone, name);
+      }
+    };
+
+    sock.ev.on("contacts.upsert", ingestContacts);
+    sock.ev.on("contacts.update", ingestContacts);
 
     sock.ev.on("connection.update", async (update) => {
       if (session.destroyed) return;
@@ -273,15 +378,20 @@ async function startSession(instanceKey, opts = {}) {
       }
     });
 
-    sock.ev.on("messaging-history.set", async ({ messages }) => {
+    sock.ev.on("messaging-history.set", async ({ messages, contacts }) => {
+      ingestContacts(contacts);
       if (!Array.isArray(messages) || messages.length === 0) return;
       for (const m of messages) {
         if (!m?.key?.remoteJid) continue;
         if (session.ignoreGroups && String(m.key.remoteJid).endsWith("@g.us")) continue;
+        enrichMessageIdentity(session, m);
         pushRecentMessage(session, m);
       }
       if (session.syncHistory) {
         const recentSlice = session.recentMessages.slice(-50);
+        for (const m of recentSlice) {
+          await enrichMediaBase64(sock, m);
+        }
         await dispatchWebhook(session, {
           event: "MESSAGES_SET",
           instance: safe,
@@ -301,6 +411,8 @@ async function startSession(instanceKey, opts = {}) {
       if (relevant.length === 0) return;
 
       for (const msg of relevant) {
+        enrichMessageIdentity(session, msg);
+        await enrichMediaBase64(sock, msg);
         pushRecentMessage(session, msg);
       }
 
