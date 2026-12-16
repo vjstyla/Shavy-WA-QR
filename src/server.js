@@ -321,15 +321,37 @@ app.get("/health", (_req, res) => {
   });
 });
 
-app.post("/sessions/connect", requireApiKey, async (req, res) => {
+function resolveInstanceKeyFromReq(req) {
+  return sanitizeKey(
+    req.params?.instanceKey ||
+      req.query?.instanceKey ||
+      req.query?.instanceName ||
+      req.body?.instanceKey ||
+      req.body?.instanceName ||
+      ""
+  );
+}
+
+app.post(["/sessions/connect", "/instance/connect"], requireApiKey, async (req, res) => {
   try {
     const {
-      instanceKey,
-      webhookUrl,
+      instanceKey: rawInstanceKey,
+      instanceName,
+      webhookUrl: rawWebhookUrl,
+      webhook,
       webhookApiKey,
       syncHistory = true,
+      syncFullHistory,
       ignoreGroups = true,
+      groupsIgnore,
     } = req.body || {};
+
+    const instanceKey = rawInstanceKey || instanceName;
+    const webhookUrl = rawWebhookUrl || webhook?.url;
+    const effectiveSyncHistory =
+      typeof syncFullHistory === "boolean" ? syncFullHistory : Boolean(syncHistory);
+    const effectiveIgnoreGroups =
+      typeof groupsIgnore === "boolean" ? groupsIgnore : Boolean(ignoreGroups);
 
     if (!instanceKey) {
       return res.status(400).json({ error: "instanceKey is required" });
@@ -338,8 +360,8 @@ app.post("/sessions/connect", requireApiKey, async (req, res) => {
     const session = await startSession(instanceKey, {
       webhookUrl,
       webhookApiKey,
-      syncHistory: Boolean(syncHistory),
-      ignoreGroups: Boolean(ignoreGroups),
+      syncHistory: effectiveSyncHistory,
+      ignoreGroups: effectiveIgnoreGroups,
     });
 
     // Wait briefly (up to 4s) for initial QR or open connection
@@ -366,10 +388,16 @@ app.post("/sessions/connect", requireApiKey, async (req, res) => {
   }
 });
 
-app.get("/sessions/:instanceKey/status", requireApiKey, async (req, res) => {
-  try {
-    const safe = sanitizeKey(req.params.instanceKey);
-    const webhookUrl = typeof req.query.webhookUrl === "string" ? req.query.webhookUrl.trim() : "";
+app.get(
+  ["/sessions/:instanceKey/status", "/instance/:instanceKey/status", "/instance/status"],
+  requireApiKey,
+  async (req, res) => {
+    try {
+      const safe = resolveInstanceKeyFromReq(req);
+      if (!safe) {
+        return res.status(400).json({ error: "instanceKey is required" });
+      }
+      const webhookUrl = typeof req.query.webhookUrl === "string" ? req.query.webhookUrl.trim() : "";
     let session = sessions.get(safe);
 
     if (!session) {
@@ -404,10 +432,16 @@ app.get("/sessions/:instanceKey/status", requireApiKey, async (req, res) => {
   }
 });
 
-app.post("/sessions/:instanceKey/sync", requireApiKey, async (req, res) => {
-  try {
-    const safe = sanitizeKey(req.params.instanceKey);
-    const { webhookUrl, limit = 50 } = req.body || {};
+app.post(
+  ["/sessions/:instanceKey/sync", "/instance/:instanceKey/sync", "/instance/sync"],
+  requireApiKey,
+  async (req, res) => {
+    try {
+      const safe = resolveInstanceKeyFromReq(req);
+      if (!safe) {
+        return res.status(400).json({ error: "instanceKey is required" });
+      }
+      const { webhookUrl, limit = 50 } = req.body || {};
     let session = sessions.get(safe);
     if (!session) {
       const { dir } = sessionPaths(safe);
@@ -445,10 +479,16 @@ app.post("/sessions/:instanceKey/sync", requireApiKey, async (req, res) => {
   }
 });
 
-app.post("/sessions/:instanceKey/send", requireApiKey, async (req, res) => {
-  try {
-    const safe = sanitizeKey(req.params.instanceKey);
-    const session = sessions.get(safe);
+app.post(
+  ["/sessions/:instanceKey/send", "/instance/:instanceKey/send", "/instance/send"],
+  requireApiKey,
+  async (req, res) => {
+    try {
+      const safe = resolveInstanceKeyFromReq(req);
+      if (!safe) {
+        return res.status(400).json({ error: "instanceKey is required" });
+      }
+      const session = sessions.get(safe);
     if (!session || !session.sock || session.state !== "open") {
       return res.status(409).json({ error: "WhatsApp session is not connected" });
     }
@@ -496,10 +536,16 @@ app.post("/sessions/:instanceKey/send", requireApiKey, async (req, res) => {
   }
 });
 
-app.delete("/sessions/:instanceKey", requireApiKey, async (req, res) => {
-  try {
-    const safe = sanitizeKey(req.params.instanceKey);
-    const session = sessions.get(safe);
+app.delete(
+  ["/sessions/:instanceKey", "/instance/:instanceKey", "/instance"],
+  requireApiKey,
+  async (req, res) => {
+    try {
+      const safe = resolveInstanceKeyFromReq(req);
+      if (!safe) {
+        return res.status(400).json({ error: "instanceKey is required" });
+      }
+      const session = sessions.get(safe);
     if (session) {
       session.destroyed = true;
       if (session.reconnectTimer) {
