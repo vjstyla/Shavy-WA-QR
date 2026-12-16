@@ -14,7 +14,11 @@ import makeWASocket, {
 const PORT = Number(process.env.PORT || 4000);
 const API_KEY = (process.env.WA_QR_ENGINE_API_KEY || "").trim();
 const SESSIONS_DIR = path.resolve(process.env.SESSIONS_DIR || "./sessions");
-const DEFAULT_WEBHOOK_URL = (process.env.DEFAULT_WEBHOOK_URL || "").trim();
+const DEFAULT_WEBHOOK_URL = (
+  process.env.DEFAULT_WEBHOOK_URL ||
+  process.env.SHAVYCRM_WEBHOOK_URL ||
+  ""
+).trim();
 
 fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 
@@ -210,6 +214,7 @@ async function startSession(instanceKey, opts = {}) {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
+        session.rawQr = qr;
         try {
           session.qrCodeBase64 = await QRCode.toDataURL(qr);
           session.state = "connecting";
@@ -221,6 +226,7 @@ async function startSession(instanceKey, opts = {}) {
       if (connection === "open") {
         session.state = "open";
         session.qrCodeBase64 = null;
+        session.rawQr = null;
         session.ownerJid = sock.user?.id || null;
         session.phoneNumber = session.ownerJid
           ? session.ownerJid.split("@")[0].split(":")[0]
@@ -332,6 +338,39 @@ function resolveInstanceKeyFromReq(req) {
   );
 }
 
+async function waitForQrOrOpen(session, timeoutMs = 4500) {
+  const deadline = Date.now() + timeoutMs;
+  while (
+    Date.now() < deadline &&
+    session.state !== "open" &&
+    !session.qrCodeBase64
+  ) {
+    await new Promise((r) => setTimeout(r, 250));
+  }
+}
+
+function buildSessionConnectPayload(session) {
+  const connected = session.state === "open";
+  const qrData = connected ? null : session.qrCodeBase64 || null;
+  const rawQr = connected ? null : session.rawQr || null;
+  return {
+    instanceKey: session.instanceKey,
+    state: session.state,
+    status: connected
+      ? "CONNECTED"
+      : session.state === "connecting" || qrData
+        ? "QR_PENDING"
+        : "DISCONNECTED",
+    connected,
+    qrCodeBase64: qrData,
+    qrCode: qrData,
+    qr: qrData,
+    base64: qrData,
+    code: rawQr,
+    phoneNumber: session.phoneNumber,
+  };
+}
+
 app.post(["/sessions/connect", "/instance/connect"], requireApiKey, async (req, res) => {
   try {
     const {
@@ -364,29 +403,43 @@ app.post(["/sessions/connect", "/instance/connect"], requireApiKey, async (req, 
       ignoreGroups: effectiveIgnoreGroups,
     });
 
-    // Wait briefly (up to 4s) for initial QR or open connection
-    const deadline = Date.now() + 4000;
-    while (
-      Date.now() < deadline &&
-      session.state !== "open" &&
-      !session.qrCodeBase64
-    ) {
-      await new Promise((r) => setTimeout(r, 250));
-    }
-
-    const connected = session.state === "open";
-    res.json({
-      instanceKey: session.instanceKey,
-      state: session.state,
-      status: connected ? "CONNECTED" : session.state === "connecting" ? "QR_PENDING" : "DISCONNECTED",
-      connected,
-      qrCodeBase64: connected ? null : session.qrCodeBase64,
-      phoneNumber: session.phoneNumber,
-    });
+    await waitForQrOrOpen(session, 4500);
+    res.json(buildSessionConnectPayload(session));
   } catch (err) {
     res.status(500).json({ error: err.message || "Failed to start session" });
   }
 });
+
+app.get(
+  ["/instance/connect/:instanceKey", "/sessions/connect/:instanceKey"],
+  requireApiKey,
+  async (req, res) => {
+    try {
+      const safe = resolveInstanceKeyFromReq(req);
+      if (!safe) {
+        return res.status(400).json({ error: "instanceKey is required" });
+      }
+      const queryWebhookUrl =
+        typeof req.query.webhookUrl === "string" ? req.query.webhookUrl.trim() : "";
+
+      let session = sessions.get(safe);
+      if (!session || (!session.sock && session.state !== "open")) {
+        session = await startSession(safe, queryWebhookUrl ? { webhookUrl: queryWebhookUrl } : {});
+      } else if (queryWebhookUrl && queryWebhookUrl !== session.webhookUrl) {
+        session.webhookUrl = queryWebhookUrl;
+        writeSessionMeta(safe, { webhookUrl: queryWebhookUrl });
+      }
+
+      if (session.state !== "open" && !session.qrCodeBase64) {
+        await waitForQrOrOpen(session, 4500);
+      }
+
+      res.json(buildSessionConnectPayload(session));
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Failed to connect/fetch QR" });
+    }
+  }
+);
 
 app.get(
   ["/sessions/:instanceKey/status", "/instance/:instanceKey/status", "/instance/status"],
