@@ -131,6 +131,9 @@ async function dispatchWebhook(session, payload) {
         signal: AbortSignal.timeout(10000),
       });
       if (res.ok || res.status < 500 || attempt === 2) {
+        if (!res.ok) {
+          console.warn(`[${session.instanceKey}] Webhook HTTP ${res.status} -> ${targetUrl}`);
+        }
         return { sent: res.ok, status: res.status };
       }
     } catch (err) {
@@ -146,7 +149,12 @@ async function dispatchWebhook(session, payload) {
 
 async function enrichMediaBase64(sock, msg) {
   try {
-    const raw = msg?.message;
+    const rawWrapper = msg?.message;
+    const raw =
+      rawWrapper?.ephemeralMessage?.message ||
+      rawWrapper?.viewOnceMessage?.message ||
+      rawWrapper?.viewOnceMessageV2?.message ||
+      rawWrapper;
     if (!raw) return msg;
     const img = raw.imageMessage;
     const sticker = raw.stickerMessage;
@@ -156,8 +164,9 @@ async function enrichMediaBase64(sock, msg) {
     const fileLen = Number(mediaNode.fileLength || 0);
     if (fileLen > 2 * 1024 * 1024) return msg;
 
+    const downloadTarget = raw === rawWrapper ? msg : { ...msg, message: raw };
     const buffer = await downloadMediaMessage(
-      msg,
+      downloadTarget,
       "buffer",
       {},
       { reuploadRequest: sock.updateMediaMessage }
@@ -176,14 +185,19 @@ function recordLidMapping(session, lidCandidate, phoneCandidate, nameCandidate) 
   if (!session) return;
   const lid = typeof lidCandidate === "string" ? lidCandidate.trim() : "";
   const rawPhone = typeof phoneCandidate === "string" ? phoneCandidate.trim() : "";
-  if (lid && lid.endsWith("@lid") && rawPhone) {
-    const phoneJid = rawPhone.includes("@")
-      ? rawPhone
-      : `${rawPhone.replace(/\D/g, "")}@s.whatsapp.net`;
-    if (phoneJid.endsWith("@s.whatsapp.net")) {
-      session.lidToPhone.set(lid, phoneJid);
-      if (nameCandidate && typeof nameCandidate === "string" && nameCandidate.trim()) {
-        session.contactNames.set(phoneJid, nameCandidate.trim());
+  if (lid && lid.endsWith("@lid")) {
+    if (nameCandidate && typeof nameCandidate === "string" && nameCandidate.trim()) {
+      session.contactNames.set(lid, nameCandidate.trim());
+    }
+    if (rawPhone) {
+      const phoneJid = rawPhone.includes("@")
+        ? rawPhone
+        : `${rawPhone.replace(/\D/g, "")}@s.whatsapp.net`;
+      if (phoneJid.endsWith("@s.whatsapp.net")) {
+        session.lidToPhone.set(lid, phoneJid);
+        if (nameCandidate && typeof nameCandidate === "string" && nameCandidate.trim()) {
+          session.contactNames.set(phoneJid, nameCandidate.trim());
+        }
       }
     }
   }
@@ -223,6 +237,9 @@ function enrichMessageIdentity(session, msg) {
       if (!msg.pushName && session.contactNames.has(mapped)) {
         msg.pushName = session.contactNames.get(mapped);
       }
+    }
+    if (!msg.pushName && session.contactNames.has(jid)) {
+      msg.pushName = session.contactNames.get(jid);
     }
   } else if (jid.endsWith("@s.whatsapp.net") && !msg.pushName && session.contactNames.has(jid)) {
     msg.pushName = session.contactNames.get(jid);
@@ -664,6 +681,12 @@ app.post(
         return res.status(400).json({ error: "instanceKey is required" });
       }
       let session = sessions.get(safe);
+      if (!session) {
+        const { dir } = sessionPaths(safe);
+        if (fs.existsSync(dir)) {
+          session = await startSession(safe);
+        }
+      }
       if (session && session.state !== "open") {
         const waitDeadline = Date.now() + 3000;
         while (Date.now() < waitDeadline && session.state !== "open") {
