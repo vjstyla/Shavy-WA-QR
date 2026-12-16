@@ -111,13 +111,31 @@ function buildWebhookTarget(rawUrl, apiKey) {
   }
 }
 
+function sanitizeUrlForLog(rawUrl) {
+  if (!rawUrl) return "";
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.searchParams.has("apikey")) {
+      parsed.searchParams.set("apikey", "***");
+    }
+    return parsed.toString();
+  } catch {
+    return String(rawUrl).replace(/([?&]apikey=)[^&]+/gi, "$1***");
+  }
+}
+
 async function dispatchWebhook(session, payload) {
+  const rawBaseUrl = session.webhookUrl || DEFAULT_WEBHOOK_URL;
   const targetUrl = buildWebhookTarget(
-    session.webhookUrl || DEFAULT_WEBHOOK_URL,
+    rawBaseUrl,
     session.webhookApiKey || API_KEY
   );
-  if (!targetUrl) return { sent: false, reason: "missing_webhook_url" };
+  if (!targetUrl) {
+    console.warn(`[${session.instanceKey}] Webhook skipped: missing DEFAULT_WEBHOOK_URL / session.webhookUrl`);
+    return { sent: false, reason: "missing_webhook_url" };
+  }
 
+  const safeLogUrl = sanitizeUrlForLog(targetUrl);
   const effectiveKey = session.webhookApiKey || API_KEY;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
@@ -132,14 +150,24 @@ async function dispatchWebhook(session, payload) {
       });
       if (res.ok || res.status < 500 || attempt === 2) {
         if (!res.ok) {
-          console.warn(`[${session.instanceKey}] Webhook HTTP ${res.status} -> ${targetUrl}`);
+          const errBody = await res.text().catch(() => "");
+          console.warn(
+            `[${session.instanceKey}] Webhook HTTP ${res.status} -> ${safeLogUrl}: ${errBody.slice(0, 200)}`
+          );
+          return { sent: false, status: res.status, detail: errBody.slice(0, 200) };
         }
-        return { sent: res.ok, status: res.status };
+        return { sent: true, status: res.status };
       }
+      console.warn(
+        `[${session.instanceKey}] Webhook HTTP ${res.status} -> ${safeLogUrl} (attempt ${attempt}/2, retrying...)`
+      );
     } catch (err) {
       if (attempt === 2) {
-        console.error(`[${session.instanceKey}] Webhook dispatch failed:`, err.message);
-        return { sent: false, reason: err.message };
+        console.error(
+          `[${session.instanceKey}] Webhook dispatch failed -> ${safeLogUrl}:`,
+          err?.message || String(err)
+        );
+        return { sent: false, reason: err?.message || "network_error" };
       }
     }
     await new Promise((r) => setTimeout(r, 750));
@@ -147,22 +175,48 @@ async function dispatchWebhook(session, payload) {
   return { sent: false, reason: "unknown" };
 }
 
+function unwrapMessageContent(rawWrapper) {
+  let current = rawWrapper;
+  for (let depth = 0; depth < 5 && current && typeof current === "object"; depth += 1) {
+    const next =
+      current.ephemeralMessage?.message ||
+      current.viewOnceMessage?.message ||
+      current.viewOnceMessageV2?.message ||
+      current.viewOnceMessageV2Extension?.message ||
+      current.documentWithCaptionMessage?.message ||
+      null;
+    if (!next) break;
+    current = next;
+  }
+  return current;
+}
+
 async function enrichMediaBase64(sock, msg) {
   try {
     const rawWrapper = msg?.message;
-    const raw =
-      rawWrapper?.ephemeralMessage?.message ||
-      rawWrapper?.viewOnceMessage?.message ||
-      rawWrapper?.viewOnceMessageV2?.message ||
-      rawWrapper;
+    const raw = unwrapMessageContent(rawWrapper);
     if (!raw) return msg;
     const img = raw.imageMessage;
     const sticker = raw.stickerMessage;
     const mediaNode = img || sticker;
-    if (!mediaNode || mediaNode.base64) return msg;
+    if (!mediaNode) return msg;
+
+    const mime = mediaNode.mimetype || (sticker ? "image/webp" : "image/jpeg");
+    if (typeof mediaNode.base64 === "string" && mediaNode.base64.trim()) {
+      const b64 = mediaNode.base64.trim();
+      if (!b64.startsWith("data:") && !b64.startsWith("http://") && !b64.startsWith("https://")) {
+        mediaNode.base64 = `data:${mime};base64,${b64}`;
+      }
+      return msg;
+    }
 
     const fileLen = Number(mediaNode.fileLength || 0);
-    if (fileLen > 2 * 1024 * 1024) return msg;
+    if (fileLen > 2 * 1024 * 1024) {
+      console.warn(
+        `[Media] Skipping base64 download (${fileLen} bytes > 2MB); keeping URL fallback`
+      );
+      return msg;
+    }
 
     const downloadTarget = raw === rawWrapper ? msg : { ...msg, message: raw };
     const buffer = await downloadMediaMessage(
@@ -172,12 +226,13 @@ async function enrichMediaBase64(sock, msg) {
       { reuploadRequest: sock.updateMediaMessage }
     );
     if (Buffer.isBuffer(buffer) && buffer.length > 0 && buffer.length <= 2 * 1024 * 1024) {
-      const mime =
-        mediaNode.mimetype || (sticker ? "image/webp" : "image/jpeg");
       mediaNode.base64 = `data:${mime};base64,${buffer.toString("base64")}`;
     }
-  } catch {
-    // Non-fatal: keep message even if media download fails
+  } catch (err) {
+    console.warn(
+      "[Media] Non-fatal downloadMediaMessage error; keeping URL fallback:",
+      err?.message || String(err)
+    );
   }
   return msg;
 }
@@ -226,23 +281,34 @@ function enrichMessageIdentity(session, msg) {
     .map((v) => v.trim())
     .find((v) => v.endsWith("@s.whatsapp.net") || /^\+?\d{7,15}$/.test(v));
 
+  const cleanPushName =
+    !msg.key.fromMe && typeof msg.pushName === "string" ? msg.pushName.trim() : "";
+
   if (jid.endsWith("@lid")) {
     if (alt) {
-      recordLidMapping(session, jid, alt, msg.pushName);
+      recordLidMapping(session, jid, alt, cleanPushName);
+    } else if (cleanPushName) {
+      session.contactNames.set(jid, cleanPushName);
     }
     const mapped = session.lidToPhone.get(jid);
     if (mapped) {
       if (!msg.key.remoteJidAlt) msg.key.remoteJidAlt = mapped;
       if (!msg.key.senderPn) msg.key.senderPn = mapped;
-      if (!msg.pushName && session.contactNames.has(mapped)) {
+      if (cleanPushName) {
+        session.contactNames.set(mapped, cleanPushName);
+      } else if (!msg.pushName && session.contactNames.has(mapped)) {
         msg.pushName = session.contactNames.get(mapped);
       }
     }
     if (!msg.pushName && session.contactNames.has(jid)) {
       msg.pushName = session.contactNames.get(jid);
     }
-  } else if (jid.endsWith("@s.whatsapp.net") && !msg.pushName && session.contactNames.has(jid)) {
-    msg.pushName = session.contactNames.get(jid);
+  } else if (jid.endsWith("@s.whatsapp.net")) {
+    if (cleanPushName) {
+      session.contactNames.set(jid, cleanPushName);
+    } else if (!msg.pushName && session.contactNames.has(jid)) {
+      msg.pushName = session.contactNames.get(jid);
+    }
   }
   return msg;
 }
@@ -329,10 +395,20 @@ async function startSession(instanceKey, opts = {}) {
       if (!Array.isArray(contacts)) return;
       for (const c of contacts) {
         const id = typeof c?.id === "string" ? c.id : "";
-        const lid = typeof c?.lid === "string" ? c.lid : id.endsWith("@lid") ? id : "";
+        const jid = typeof c?.jid === "string" ? c.jid : "";
+        const lid =
+          typeof c?.lid === "string"
+            ? c.lid
+            : id.endsWith("@lid")
+              ? id
+              : jid.endsWith("@lid")
+                ? jid
+                : "";
         const phone =
           (typeof c?.phoneNumber === "string" && c.phoneNumber) ||
-          (id.endsWith("@s.whatsapp.net") ? id : "");
+          (typeof c?.pn === "string" && c.pn) ||
+          (id.endsWith("@s.whatsapp.net") ? id : "") ||
+          (jid.endsWith("@s.whatsapp.net") ? jid : "");
         const name = c?.notify || c?.name || c?.verifiedName || "";
         recordLidMapping(session, lid, phone, name);
       }
@@ -678,7 +754,10 @@ app.post(
     try {
       const safe = resolveInstanceKeyFromReq(req);
       if (!safe) {
-        return res.status(400).json({ error: "instanceKey is required" });
+        return res.status(400).json({
+          error: "instanceKey is required",
+          detail: "Provide instanceKey in the URL path or request body.",
+        });
       }
       let session = sessions.get(safe);
       if (!session) {
@@ -693,10 +772,18 @@ app.post(
           await new Promise((r) => setTimeout(r, 250));
         }
       }
-      if (!session || !session.sock || session.state !== "open") {
+      if (!session) {
+        return res.status(404).json({
+          error: "WhatsApp session not found",
+          detail: `No active or saved session exists for "${safe}". Scan the QR code to connect.`,
+          state: "missing",
+        });
+      }
+      if (!session.sock || session.state !== "open") {
         return res.status(409).json({
           error: "WhatsApp session is not connected",
-          state: session?.state || "missing",
+          detail: `Session "${safe}" is currently "${session.state}". Wait for reconnection or re-scan QR.`,
+          state: session.state || "disconnected",
         });
       }
 
@@ -756,7 +843,15 @@ app.post(
       key: sent?.key || null,
     });
   } catch (err) {
-    res.status(500).json({ error: err.message || "Failed to send WhatsApp message" });
+    const errMsg = err?.message || "Failed to send WhatsApp message";
+    const statusCode =
+      /connection closed|not open|disconnected/i.test(errMsg) ? 409 : 500;
+    console.error(`[${req.params?.instanceKey || "unknown"}] Send failed:`, errMsg);
+    res.status(statusCode).json({
+      error: "Failed to send WhatsApp message",
+      detail: errMsg,
+      state: sessions.get(resolveInstanceKeyFromReq(req) || "")?.state || "unknown",
+    });
   }
 });
 
