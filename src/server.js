@@ -118,21 +118,30 @@ async function dispatchWebhook(session, payload) {
   );
   if (!targetUrl) return { sent: false, reason: "missing_webhook_url" };
 
-  try {
-    const res = await fetch(targetUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        apikey: session.webhookApiKey || API_KEY,
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(10000),
-    });
-    return { sent: res.ok, status: res.status };
-  } catch (err) {
-    console.error(`[${session.instanceKey}] Webhook dispatch failed:`, err.message);
-    return { sent: false, reason: err.message };
+  const effectiveKey = session.webhookApiKey || API_KEY;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      const res = await fetch(targetUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(effectiveKey ? { apikey: effectiveKey, "x-api-key": effectiveKey } : {}),
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (res.ok || res.status < 500 || attempt === 2) {
+        return { sent: res.ok, status: res.status };
+      }
+    } catch (err) {
+      if (attempt === 2) {
+        console.error(`[${session.instanceKey}] Webhook dispatch failed:`, err.message);
+        return { sent: false, reason: err.message };
+      }
+    }
+    await new Promise((r) => setTimeout(r, 750));
   }
+  return { sent: false, reason: "unknown" };
 }
 
 async function enrichMediaBase64(sock, msg) {
@@ -289,6 +298,7 @@ async function startSession(instanceKey, opts = {}) {
       auth: state,
       logger: pino({ level: "silent" }),
       printQRInTerminal: false,
+      markOnlineOnConnect: false,
       syncFullHistory: Boolean(session.syncHistory),
       browser: ["ShavyCRM", "Chrome", "120.0.0"],
     });
@@ -653,42 +663,68 @@ app.post(
       if (!safe) {
         return res.status(400).json({ error: "instanceKey is required" });
       }
-      const session = sessions.get(safe);
-    if (!session || !session.sock || session.state !== "open") {
-      return res.status(409).json({ error: "WhatsApp session is not connected" });
-    }
-
-    const { number, to, text, mediaUrl, mediaType, caption, fileName } = req.body || {};
-    const rawTarget = String(to || number || "").trim();
-    const jid = rawTarget.includes("@")
-      ? rawTarget
-      : `${rawTarget.replace(/\D/g, "")}@s.whatsapp.net`;
-
-    if (!jid || jid.startsWith("@")) {
-      return res.status(400).json({ error: "Valid recipient phone number or JID is required" });
-    }
-
-    let messageContent;
-    if (mediaUrl) {
-      const kind = String(mediaType || "document").toLowerCase();
-      if (kind === "image") {
-        messageContent = { image: { url: mediaUrl }, caption: caption || text || undefined };
-      } else if (kind === "video") {
-        messageContent = { video: { url: mediaUrl }, caption: caption || text || undefined };
-      } else if (kind === "audio") {
-        messageContent = { audio: { url: mediaUrl }, mimetype: "audio/ogg; codecs=opus" };
-      } else {
-        messageContent = {
-          document: { url: mediaUrl },
-          fileName: fileName || "attachment",
-          caption: caption || text || undefined,
-        };
+      let session = sessions.get(safe);
+      if (session && session.state !== "open") {
+        const waitDeadline = Date.now() + 3000;
+        while (Date.now() < waitDeadline && session.state !== "open") {
+          await new Promise((r) => setTimeout(r, 250));
+        }
       }
-    } else if (text) {
-      messageContent = { text: String(text) };
-    } else {
-      return res.status(400).json({ error: "text or mediaUrl is required" });
-    }
+      if (!session || !session.sock || session.state !== "open") {
+        return res.status(409).json({
+          error: "WhatsApp session is not connected",
+          state: session?.state || "missing",
+        });
+      }
+
+      const {
+        number,
+        to,
+        phone,
+        jid: bodyJid,
+        remoteJid,
+        text,
+        message,
+        content,
+        mediaUrl,
+        mediaType,
+        caption,
+        fileName,
+      } = req.body || {};
+      const rawTarget = String(to || number || phone || bodyJid || remoteJid || "").trim();
+      const effectiveText = text ?? message ?? content ?? "";
+      const resolvedLidPhone = rawTarget.toLowerCase().endsWith("@lid")
+        ? session.lidToPhone?.get(rawTarget) || rawTarget
+        : rawTarget;
+      const jid = resolvedLidPhone.includes("@")
+        ? resolvedLidPhone
+        : `${resolvedLidPhone.replace(/\D/g, "")}@s.whatsapp.net`;
+
+      if (!jid || jid.startsWith("@")) {
+        return res.status(400).json({ error: "Valid recipient phone number or JID is required" });
+      }
+
+      let messageContent;
+      if (mediaUrl) {
+        const kind = String(mediaType || "document").toLowerCase();
+        if (kind === "image") {
+          messageContent = { image: { url: mediaUrl }, caption: caption || effectiveText || undefined };
+        } else if (kind === "video") {
+          messageContent = { video: { url: mediaUrl }, caption: caption || effectiveText || undefined };
+        } else if (kind === "audio") {
+          messageContent = { audio: { url: mediaUrl }, mimetype: "audio/ogg; codecs=opus" };
+        } else {
+          messageContent = {
+            document: { url: mediaUrl },
+            fileName: fileName || "attachment",
+            caption: caption || effectiveText || undefined,
+          };
+        }
+      } else if (effectiveText) {
+        messageContent = { text: String(effectiveText) };
+      } else {
+        return res.status(400).json({ error: "text or mediaUrl is required" });
+      }
 
     const sent = await session.sock.sendMessage(jid, messageContent);
     res.json({
