@@ -267,6 +267,13 @@ function isDisplayableMessage(msg) {
   return DISPLAYABLE_MSG_KEYS.some((k) => Boolean(raw[k]));
 }
 
+function stripEncryptedMediaUrl(mediaNode) {
+  if (!mediaNode || typeof mediaNode.url !== "string") return;
+  if (/mmg\.whatsapp\.net|\.enc(\?|$)/i.test(mediaNode.url)) {
+    delete mediaNode.url;
+  }
+}
+
 async function enrichMediaBase64(sock, msg) {
   try {
     const rawWrapper = msg?.message;
@@ -289,8 +296,9 @@ async function enrichMediaBase64(sock, msg) {
     const fileLen = Number(mediaNode.fileLength || 0);
     if (fileLen > 2 * 1024 * 1024) {
       console.warn(
-        `[Media] Skipping base64 download (${fileLen} bytes > 2MB); keeping URL fallback`
+        `[Media] Skipping base64 download (${fileLen} bytes > 2MB); stripping encrypted .enc URL`
       );
+      stripEncryptedMediaUrl(mediaNode);
       return msg;
     }
 
@@ -303,12 +311,16 @@ async function enrichMediaBase64(sock, msg) {
     );
     if (Buffer.isBuffer(buffer) && buffer.length > 0 && buffer.length <= 2 * 1024 * 1024) {
       mediaNode.base64 = `data:${mime};base64,${buffer.toString("base64")}`;
+    } else {
+      stripEncryptedMediaUrl(mediaNode);
     }
   } catch (err) {
     console.warn(
-      "[Media] Non-fatal downloadMediaMessage error; keeping URL fallback:",
+      "[Media] Non-fatal downloadMediaMessage error; stripping encrypted .enc URL:",
       err?.message || String(err)
     );
+    const raw = unwrapMessageContent(msg?.message);
+    stripEncryptedMediaUrl(raw?.imageMessage || raw?.stickerMessage);
   }
   return msg;
 }
@@ -461,7 +473,6 @@ async function startSession(instanceKey, opts = {}) {
       version,
       auth: state,
       logger: pino({ level: "silent" }),
-      printQRInTerminal: false,
       markOnlineOnConnect: false,
       syncFullHistory: Boolean(session.syncHistory),
       browser: ["ShavyCRM", "Chrome", "120.0.0"],
