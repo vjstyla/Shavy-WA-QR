@@ -830,7 +830,7 @@ app.post(
       if (!safe) {
         return res.status(400).json({ error: "instanceKey is required" });
       }
-      const { webhookUrl, limit = 50 } = req.body || {};
+      const { webhookUrl, limit = 50, syncRange = "30d" } = req.body || {};
     let session = sessions.get(safe);
     if (!session) {
       const { dir } = sessionPaths(safe);
@@ -845,7 +845,15 @@ app.post(
     }
 
     const max = Math.min(200, Math.max(1, Number(limit) || 50));
-    const messages = session.recentMessages.slice(-max);
+    const cutoffSec = Math.floor(Date.now() / 1000) - 30 * 24 * 60 * 60;
+    const filtered =
+      syncRange === "all"
+        ? session.recentMessages
+        : session.recentMessages.filter((m) => {
+            const ts = Number(m?.messageTimestamp || 0);
+            return !ts || ts >= cutoffSec;
+          });
+    const messages = filtered.slice(-max);
 
     let webhookResult = null;
     if (messages.length > 0 && (session.webhookUrl || DEFAULT_WEBHOOK_URL)) {
@@ -859,6 +867,8 @@ app.post(
     res.json({
       ok: true,
       instanceKey: safe,
+      syncRange,
+      totalCached: session.recentMessages.length,
       count: messages.length,
       messages,
       webhookResult,
