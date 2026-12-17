@@ -1,4 +1,4 @@
-# shavy-wa-qr
+# ShavyCRM WhatsApp QR Bridge
 
 First-party, standalone **WhatsApp Web QR Engine** for **ShavyCRM**, powered by **Node.js** (`>=20`), **Express**, and **`@whiskeysockets/baileys` (`^7.2.3`)** with persistent multi-file session storage.
 
