@@ -23,6 +23,20 @@ const DEFAULT_WEBHOOK_URL = (
 
 fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 
+process.on("unhandledRejection", (reason) => {
+  const msg = reason instanceof Error ? reason.message : String(reason);
+  console.warn("[shavy-wa-qr] Caught unhandledRejection (non-fatal):", msg);
+});
+process.on("uncaughtException", (err) => {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/bad-request|not-authorized|timed out|connection closed/i.test(msg) || err?.isBoom) {
+    console.warn("[shavy-wa-qr] Caught non-fatal Baileys exception:", msg);
+    return;
+  }
+  console.error("[shavy-wa-qr] Fatal uncaughtException:", err);
+  process.exit(1);
+});
+
 const app = express();
 app.use(express.json({ limit: "10mb" }));
 
@@ -62,7 +76,45 @@ function sessionPaths(instanceKey) {
     safe,
     dir,
     metaFile: path.join(dir, "session-meta.json"),
+    cacheFile: path.join(dir, "cache.json"),
   };
+}
+
+function readSessionCache(instanceKey) {
+  const { cacheFile } = sessionPaths(instanceKey);
+  try {
+    if (fs.existsSync(cacheFile)) {
+      const parsed = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+      return {
+        lidToPhone: new Map(Array.isArray(parsed?.lidToPhone) ? parsed.lidToPhone : []),
+        contactNames: new Map(Array.isArray(parsed?.contactNames) ? parsed.contactNames : []),
+        recentMessages: Array.isArray(parsed?.recentMessages) ? parsed.recentMessages.slice(-200) : [],
+      };
+    }
+  } catch {
+    // ignore corrupt cache
+  }
+  return { lidToPhone: new Map(), contactNames: new Map(), recentMessages: [] };
+}
+
+function scheduleSaveSessionCache(session) {
+  if (!session || session.destroyed) return;
+  if (session.cacheSaveTimer) return;
+  session.cacheSaveTimer = setTimeout(() => {
+    session.cacheSaveTimer = null;
+    try {
+      const { dir, cacheFile } = sessionPaths(session.instanceKey);
+      fs.mkdirSync(dir, { recursive: true });
+      const payload = {
+        lidToPhone: Array.from(session.lidToPhone.entries()),
+        contactNames: Array.from(session.contactNames.entries()),
+        recentMessages: session.recentMessages.slice(-200),
+      };
+      fs.writeFileSync(cacheFile, JSON.stringify(payload), "utf8");
+    } catch (err) {
+      console.warn(`[${session.instanceKey}] Failed to persist cache:`, err?.message || err);
+    }
+  }, 500);
 }
 
 function readSessionMeta(instanceKey) {
@@ -90,7 +142,7 @@ function clearAuthFilesOnly(instanceKey) {
   const { dir } = sessionPaths(instanceKey);
   if (!fs.existsSync(dir)) return;
   for (const entry of fs.readdirSync(dir)) {
-    if (entry === "session-meta.json") continue;
+    if (entry === "session-meta.json" || entry === "cache.json") continue;
     fs.rmSync(path.join(dir, entry), { recursive: true, force: true });
   }
 }
@@ -265,6 +317,7 @@ function recordLidMapping(session, lidCandidate, phoneCandidate, nameCandidate) 
   ) {
     session.contactNames.set(rawPhone, nameCandidate.trim());
   }
+  scheduleSaveSessionCache(session);
 }
 
 function enrichMessageIdentity(session, msg) {
@@ -306,6 +359,7 @@ function enrichMessageIdentity(session, msg) {
   } else if (jid.endsWith("@s.whatsapp.net")) {
     if (cleanPushName) {
       session.contactNames.set(jid, cleanPushName);
+      scheduleSaveSessionCache(session);
     } else if (!msg.pushName && session.contactNames.has(jid)) {
       msg.pushName = session.contactNames.get(jid);
     }
@@ -320,6 +374,7 @@ function pushRecentMessage(session, msg) {
   if (session.recentMessages.length > 200) {
     session.recentMessages.splice(0, session.recentMessages.length - 200);
   }
+  scheduleSaveSessionCache(session);
 }
 
 async function startSession(instanceKey, opts = {}) {
@@ -335,6 +390,7 @@ async function startSession(instanceKey, opts = {}) {
 
   let session = sessions.get(safe);
   if (!session) {
+    const cached = readSessionCache(safe);
     session = {
       instanceKey: safe,
       sock: null,
@@ -346,9 +402,10 @@ async function startSession(instanceKey, opts = {}) {
       webhookApiKey: meta.webhookApiKey || API_KEY,
       syncHistory: meta.syncHistory !== false,
       ignoreGroups: meta.ignoreGroups !== false,
-      recentMessages: [],
-      lidToPhone: new Map(),
-      contactNames: new Map(),
+      recentMessages: cached.recentMessages,
+      lidToPhone: cached.lidToPhone,
+      contactNames: cached.contactNames,
+      cacheSaveTimer: null,
       reconnectTimer: null,
       starting: false,
       destroyed: false,
@@ -803,9 +860,25 @@ app.post(
       } = req.body || {};
       const rawTarget = String(to || number || phone || bodyJid || remoteJid || "").trim();
       const effectiveText = text ?? message ?? content ?? "";
-      const resolvedLidPhone = rawTarget.toLowerCase().endsWith("@lid")
+      let resolvedLidPhone = rawTarget.toLowerCase().endsWith("@lid")
         ? session.lidToPhone?.get(rawTarget) || rawTarget
         : rawTarget;
+
+      if (resolvedLidPhone.toLowerCase().endsWith("@lid")) {
+        try {
+          const pn = await session.sock.signalRepository?.lidMapping?.getPNForLID?.(resolvedLidPhone);
+          if (pn && typeof pn === "string") {
+            const normalizedPn = pn.includes("@")
+              ? pn.replace(/:\d+@/, "@")
+              : `${pn.replace(/\D/g, "")}@s.whatsapp.net`;
+            recordLidMapping(session, resolvedLidPhone, normalizedPn);
+            resolvedLidPhone = normalizedPn;
+          }
+        } catch {
+          // Ignore lidMapping lookup failures
+        }
+      }
+
       const jid = resolvedLidPhone.includes("@")
         ? resolvedLidPhone
         : `${resolvedLidPhone.replace(/\D/g, "")}@s.whatsapp.net`;
@@ -844,12 +917,22 @@ app.post(
     });
   } catch (err) {
     const errMsg = err?.message || "Failed to send WhatsApp message";
-    const statusCode =
-      /connection closed|not open|disconnected/i.test(errMsg) ? 409 : 500;
+    const isUnmappedLidBadRequest =
+      /bad-request/i.test(errMsg) &&
+      String(req.body?.to || req.body?.number || req.body?.phone || req.body?.jid || "").includes("@lid");
+    const statusCode = isUnmappedLidBadRequest
+      ? 422
+      : /connection closed|not open|disconnected/i.test(errMsg)
+        ? 409
+        : 500;
     console.error(`[${req.params?.instanceKey || "unknown"}] Send failed:`, errMsg);
     res.status(statusCode).json({
-      error: "Failed to send WhatsApp message",
-      detail: errMsg,
+      error: isUnmappedLidBadRequest
+        ? "Cannot send to unmapped WhatsApp @lid JID"
+        : "Failed to send WhatsApp message",
+      detail: isUnmappedLidBadRequest
+        ? "WhatsApp rejected the @lid recipient (bad-request). Wait for the contact to message again or reply using their phone number."
+        : errMsg,
       state: sessions.get(resolveInstanceKeyFromReq(req) || "")?.state || "unknown",
     });
   }
