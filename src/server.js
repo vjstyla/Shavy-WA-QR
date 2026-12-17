@@ -243,6 +243,30 @@ function unwrapMessageContent(rawWrapper) {
   return current;
 }
 
+const DISPLAYABLE_MSG_KEYS = [
+  "conversation",
+  "extendedTextMessage",
+  "imageMessage",
+  "stickerMessage",
+  "videoMessage",
+  "audioMessage",
+  "documentMessage",
+  "locationMessage",
+  "contactMessage",
+  "contactsArrayMessage",
+  "buttonsResponseMessage",
+  "listResponseMessage",
+  "templateButtonReplyMessage",
+  "interactiveResponseMessage",
+  "reactionMessage",
+];
+
+function isDisplayableMessage(msg) {
+  const raw = unwrapMessageContent(msg?.message);
+  if (!raw || typeof raw !== "object") return false;
+  return DISPLAYABLE_MSG_KEYS.some((k) => Boolean(raw[k]));
+}
+
 async function enrichMediaBase64(sock, msg) {
   try {
     const rawWrapper = msg?.message;
@@ -454,16 +478,13 @@ async function startSession(instanceKey, opts = {}) {
         const id = typeof c?.id === "string" ? c.id : "";
         const jid = typeof c?.jid === "string" ? c.jid : "";
         const lid =
-          typeof c?.lid === "string"
-            ? c.lid
-            : id.endsWith("@lid")
-              ? id
-              : jid.endsWith("@lid")
-                ? jid
-                : "";
+          (typeof c?.lid === "string" && c.lid) ||
+          (typeof c?.lidJid === "string" && c.lidJid) ||
+          (id.endsWith("@lid") ? id : jid.endsWith("@lid") ? jid : "");
         const phone =
           (typeof c?.phoneNumber === "string" && c.phoneNumber) ||
           (typeof c?.pn === "string" && c.pn) ||
+          (typeof c?.pnJid === "string" && c.pnJid) ||
           (id.endsWith("@s.whatsapp.net") ? id : "") ||
           (jid.endsWith("@s.whatsapp.net") ? jid : "");
         const name = c?.notify || c?.name || c?.verifiedName || "";
@@ -471,8 +492,38 @@ async function startSession(instanceKey, opts = {}) {
       }
     };
 
+    const ingestChats = (chats) => {
+      const list = Array.isArray(chats) ? chats : chats ? [chats] : [];
+      for (const ch of list) {
+        const id = typeof ch?.id === "string" ? ch.id : "";
+        const lid =
+          (typeof ch?.lidJid === "string" && ch.lidJid) ||
+          (id.endsWith("@lid") ? id : "");
+        const phone =
+          (typeof ch?.pnJid === "string" && ch.pnJid) ||
+          (typeof ch?.phoneNumber === "string" && ch.phoneNumber) ||
+          (id.endsWith("@s.whatsapp.net") ? id : "");
+        const name = ch?.name || ch?.notify || ch?.displayName || "";
+        if (lid || phone || name) {
+          recordLidMapping(session, lid, phone, name);
+        }
+      }
+    };
+
     sock.ev.on("contacts.upsert", ingestContacts);
     sock.ev.on("contacts.update", ingestContacts);
+    sock.ev.on("chats.upsert", ingestChats);
+    sock.ev.on("chats.update", ingestChats);
+    sock.ev.on("lid-mapping.update", (mappings) => {
+      const items = Array.isArray(mappings) ? mappings : mappings ? [mappings] : [];
+      for (const item of items) {
+        const lid = typeof item?.lid === "string" ? item.lid : "";
+        const pn = typeof item?.pn === "string" ? item.pn : "";
+        if (lid && pn) {
+          recordLidMapping(session, lid, pn);
+        }
+      }
+    });
 
     sock.ev.on("connection.update", async (update) => {
       if (session.destroyed) return;
@@ -538,13 +589,15 @@ async function startSession(instanceKey, opts = {}) {
       }
     });
 
-    sock.ev.on("messaging-history.set", async ({ messages, contacts }) => {
+    sock.ev.on("messaging-history.set", async ({ messages, contacts, chats }) => {
       ingestContacts(contacts);
+      ingestChats(chats);
       if (!Array.isArray(messages) || messages.length === 0) return;
       for (const m of messages) {
         if (!m?.key?.remoteJid) continue;
         if (session.ignoreGroups && String(m.key.remoteJid).endsWith("@g.us")) continue;
         enrichMessageIdentity(session, m);
+        if (!isDisplayableMessage(m)) continue;
         pushRecentMessage(session, m);
       }
       if (session.syncHistory) {
@@ -566,12 +619,12 @@ async function startSession(instanceKey, opts = {}) {
         const jid = String(msg?.key?.remoteJid || "");
         if (!jid || jid === "status@broadcast") return false;
         if (session.ignoreGroups && jid.endsWith("@g.us")) return false;
-        return true;
+        enrichMessageIdentity(session, msg);
+        return isDisplayableMessage(msg);
       });
       if (relevant.length === 0) return;
 
       for (const msg of relevant) {
-        enrichMessageIdentity(session, msg);
         await enrichMediaBase64(sock, msg);
         pushRecentMessage(session, msg);
       }
@@ -917,22 +970,27 @@ app.post(
     });
   } catch (err) {
     const errMsg = err?.message || "Failed to send WhatsApp message";
+    const isBadRequest = /bad-request/i.test(errMsg);
     const isUnmappedLidBadRequest =
-      /bad-request/i.test(errMsg) &&
+      isBadRequest &&
       String(req.body?.to || req.body?.number || req.body?.phone || req.body?.jid || "").includes("@lid");
-    const statusCode = isUnmappedLidBadRequest
+    const statusCode = isUnmappedLidBadRequest || isBadRequest
       ? 422
-      : /connection closed|not open|disconnected/i.test(errMsg)
+      : /connection closed|not open|disconnected|closing session/i.test(errMsg)
         ? 409
         : 500;
-    console.error(`[${req.params?.instanceKey || "unknown"}] Send failed:`, errMsg);
+    console.error(`[${req.params?.instanceKey || "unknown"}] Send failed (${statusCode}):`, errMsg);
     res.status(statusCode).json({
       error: isUnmappedLidBadRequest
         ? "Cannot send to unmapped WhatsApp @lid JID"
-        : "Failed to send WhatsApp message",
+        : isBadRequest
+          ? "WhatsApp rejected the message session (bad-request)"
+          : "Failed to send WhatsApp message",
       detail: isUnmappedLidBadRequest
         ? "WhatsApp rejected the @lid recipient (bad-request). Wait for the contact to message again or reply using their phone number."
-        : errMsg,
+        : isBadRequest
+          ? "WhatsApp Signal session/device sync returned bad-request. Re-scan the WhatsApp QR code in Settings -> Channels if this persists."
+          : errMsg,
       state: sessions.get(resolveInstanceKeyFromReq(req) || "")?.state || "unknown",
     });
   }
